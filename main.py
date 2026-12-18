@@ -1,7 +1,7 @@
 """Bookstore report API: query -> render -> store -> serve."""
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
@@ -36,7 +36,7 @@ def health():
 def create_report(body: ReportRequest | None = None):
     force = bool(body and body.force)
     with generate_lock:
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = datetime.now().astimezone().date().isoformat()  # "today" where the server runs, same as the PDF title
         if not force:
             with connect() as conn:
                 existing = conn.execute(
@@ -48,7 +48,7 @@ def create_report(body: ReportRequest | None = None):
 
         report_id = uuid.uuid4().hex[:10]
         path = make_report(REPORTS_DIR / f"{report_id}.pdf")  # takes a few seconds, on purpose, inside the request
-        created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        created_at = datetime.now().astimezone().isoformat(timespec="seconds")  # local time with its offset
         with connect() as conn:
             conn.execute("INSERT INTO reports (id, path, created_at) VALUES (?, ?, ?)",
                          (report_id, str(path.relative_to(ROOT)), created_at))

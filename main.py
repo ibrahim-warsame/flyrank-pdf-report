@@ -1,15 +1,24 @@
 """Bookstore report API: query -> render -> store -> serve."""
+import threading
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
 
 from db import ROOT, connect
 from render import REPORTS_DIR, make_report
 
 app = FastAPI(title="Bookstore report API")
+
+# Two clicks that arrive at the same moment run in two worker threads. Without this lock both could see
+# "no report today yet" and both would render a file. With it, the second one waits and then finds the first.
+generate_lock = threading.Lock()
+
+
+class ReportRequest(BaseModel):
+    force: bool = False  # true = make a fresh report even if one exists today
 
 
 def to_json(row) -> dict:
@@ -24,14 +33,26 @@ def health():
 
 # A plain `def`: FastAPI runs it in a worker thread, where Playwright's sync API is allowed.
 @app.post("/reports", status_code=201)
-def create_report():
-    report_id = uuid.uuid4().hex[:10]
-    path = make_report(REPORTS_DIR / f"{report_id}.pdf")  # takes a few seconds, on purpose, inside the request
-    created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    with connect() as conn:
-        conn.execute("INSERT INTO reports (id, path, created_at) VALUES (?, ?, ?)",
-                     (report_id, str(path.relative_to(ROOT)), created_at))
-        row = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
+def create_report(body: ReportRequest | None = None):
+    force = bool(body and body.force)
+    with generate_lock:
+        today = datetime.now(timezone.utc).date().isoformat()
+        if not force:
+            with connect() as conn:
+                existing = conn.execute(
+                    "SELECT * FROM reports WHERE substr(created_at, 1, 10) = ? ORDER BY created_at DESC LIMIT 1",
+                    (today,),
+                ).fetchone()
+            if existing is not None:
+                return JSONResponse(status_code=200, content=to_json(existing))  # same request twice -> one file
+
+        report_id = uuid.uuid4().hex[:10]
+        path = make_report(REPORTS_DIR / f"{report_id}.pdf")  # takes a few seconds, on purpose, inside the request
+        created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with connect() as conn:
+            conn.execute("INSERT INTO reports (id, path, created_at) VALUES (?, ?, ?)",
+                         (report_id, str(path.relative_to(ROOT)), created_at))
+            row = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
     return to_json(row)
 
 
